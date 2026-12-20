@@ -25,6 +25,60 @@ function headersLimiteApi(res) {
   };
 }
 
+// ── Cache de respostas da API-Football ─────────────────────────────────
+// O plano atual tem 100 requisições/dia. Analisar o MESMO jogo em outro
+// mercado repetia todas as buscas (forma recente, H2H, estatística da
+// temporada...). Aqui toda resposta boa fica guardada no Supabase
+// (analise_cache) pela URL, com validade de acordo com o quanto aquele dado
+// muda. Resposta com erro ou status != 200 nunca é guardada.
+const HORA = 60 * 60 * 1000;
+const TTL_POR_ENDPOINT = [
+  [/\/teams\?search=/, 7 * 24 * HORA],          // id de time não muda
+  [/\/leagues\?team=/, 3 * 24 * HORA],          // liga atual do time
+  [/\/fixtures\/statistics\?/, 30 * 24 * HORA], // jogo encerrado não muda
+  [/\/fixtures\/headtohead\?.*last=/, 12 * HORA],
+  [/\/fixtures\/headtohead\?.*next=/, 3 * HORA],
+  [/\/fixtures\?team=.*last=/, 12 * HORA],      // forma recente
+  [/\/fixtures\?team=.*next=/, 3 * HORA],
+  [/\/teams\/statistics\?/, 12 * HORA],
+  [/\/standings\?/, 12 * HORA],
+  [/\/fixtures\?id=/, 1 * HORA],
+];
+
+function ttlDe(url) {
+  for (const [re, ttl] of TTL_POR_ENDPOINT) if (re.test(url)) return ttl;
+  return 0;
+}
+
+async function fetchApiFootball(url, opts = {}) {
+  const ttl = ttlDe(url);
+  const chave = `apifootball::${url.replace('https://v3.football.api-sports.io', '')}`;
+  if (ttl > 0) {
+    const cacheado = await getCached(chave, ttl);
+    if (cacheado) {
+      return new Response(JSON.stringify(cacheado), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-cache': 'hit' },
+      });
+    }
+  }
+  const res = await fetchComRetry(url, opts);
+  if (!res.ok || ttl === 0) return res;
+  // Lê o corpo uma vez e devolve uma Response nova com o mesmo conteúdo —
+  // quem chamou continua usando res.ok/res.json()/res.headers normalmente.
+  const corpo = await res.json().catch(() => null);
+  const temErro = corpo?.errors && Object.keys(corpo.errors).length > 0;
+  if (corpo && !temErro) await setCached(chave, corpo);
+  // Só os headers de cota são copiados: content-encoding/content-length
+  // da resposta original não valem mais pro corpo já decodificado.
+  const headers = { 'content-type': 'application/json' };
+  for (const h of ['x-ratelimit-requests-limit', 'x-ratelimit-requests-remaining', 'x-ratelimit-limit', 'x-ratelimit-remaining']) {
+    const v = res.headers.get(h);
+    if (v != null) headers[h] = v;
+  }
+  return new Response(JSON.stringify(corpo), { status: res.status, headers });
+}
+
 function parseTimes(jogo) {
   // Defesa extra: mesmo que o handler já valide tipo antes de chamar aqui,
   // não custa blindar a função em si contra input não-string.
@@ -75,7 +129,7 @@ function normalizarPais(p) {
 // confiante — sem esse flag, nada no sistema detecta isso.
 async function buscarIdTime(nome, headers, paisHint = null) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/teams?search=${encodeURIComponent(nome)}`,
       { headers }
     );
@@ -111,7 +165,7 @@ async function buscarIdTime(nome, headers, paisHint = null) {
 
 async function buscarProximoJogo(teamId, headers) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures?team=${teamId}&next=1`,
       { headers }
     );
@@ -123,7 +177,7 @@ async function buscarProximoJogo(teamId, headers) {
     // Sem próximo jogo agendado (time fora de temporada, eliminado, etc.) —
     // usa o último jogo já disputado pra ainda ter liga/temporada válidas
     // pra puxar estatísticas, em vez de desistir e deixar tudo nulo.
-    const resUltimo = await fetchComRetry(
+    const resUltimo = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures?team=${teamId}&last=1`,
       { headers }
     );
@@ -168,7 +222,7 @@ async function buscarProximoJogoCache(teamId, headers) {
 
 async function buscarHeadToHead(idA, idB, headers) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures/headtohead?h2h=${idA}-${idB}&last=10`,
       { headers }
     );
@@ -188,7 +242,7 @@ async function buscarHeadToHead(idA, idB, headers) {
 // explicitamente pedido (mercado de escanteios, ou o preview de estatísticas).
 export async function buscarEscanteiosJogo(fixtureId, headers) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures/statistics?fixture=${fixtureId}`,
       { headers }
     );
@@ -248,7 +302,7 @@ async function mediaEscanteios(fixtures, headers) {
 async function buscarClassificacao(leagueId, season, idA, idB, headers) {
   if (!leagueId || !season) return null;
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/standings?league=${leagueId}&season=${season}`,
       { headers }
     );
@@ -282,7 +336,7 @@ async function buscarClassificacao(leagueId, season, idA, idB, headers) {
 // de uma vez na temporada, ou quando o H2H aponta pra outra competição.
 async function buscarFixturePorId(fixtureId, headers) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures?id=${fixtureId}`,
       { headers }
     );
@@ -310,7 +364,7 @@ async function buscarFixturePorId(fixtureId, headers) {
 
 async function buscarFixtureFuturo(idA, idB, headers) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures/headtohead?h2h=${idA}-${idB}&next=1`,
       { headers }
     );
@@ -346,164 +400,11 @@ export function ehCompeticaoDeCopa(round, ligaNome) {
   return padraoCopa.test(texto);
 }
 
-// Mapa de mercado interno -> nome do mercado de odds na API-Football e qual
-// "value" extrair. Só mercados com correspondência INEQUÍVOCA com um mercado
-// padrão de casa de apostas entram aqui — "Lay 2x2" e "Lay Empate" não têm
-// equivalente direto e ambíguo seria pior que não comparar.
-// "complemento" = o valor que fecha o par de duas pontas dentro do MESMO
-// tipo de aposta (ex: "Over 1.5" x "Under 1.5") — usado pra de-vigar a odd
-// (remover a margem da casa) sem nenhuma chamada extra de API, já que os
-// dois valores vêm na mesma resposta de /odds. Só existe pra mercados de
-// duas saídas puras; Double Chance (Dupla Chance/Lay Empate) tem 3 saídas
-// sobrepostas e não entra nesse cálculo — ver Gate 7 no route.js.
-const ODDS_MAPA = {
-  '+1.5 Gols':      { bet: 'Goals Over/Under', value: 'Over 1.5', complemento: 'Under 1.5' },
-  '+0.5 Gols':      { bet: 'Goals Over/Under', value: 'Over 0.5', complemento: 'Under 0.5' },
-  'Under 3.5 Gols': { bet: 'Goals Over/Under', value: 'Under 3.5', complemento: 'Over 3.5' },
-  'Dupla Chance':   { bet: 'Double Chance', value: null }, // valor varia conforme quem é o favorito, tratado abaixo
-  // Lay Empate = apostar CONTRA o empate = exatamente o valor "Home/Away"
-  // do mercado Double Chance (casas de apostas já vendem isso pronto).
-  'Lay Empate':      { bet: 'Double Chance', value: 'Home/Away' },
-  'BTTS Não':        { bet: 'Both Teams Score', value: 'No', complemento: 'Yes' },
-  '+0.5 Gols 1T':    { bet: 'Goals Over/Under First Half', value: 'Over 0.5', complemento: 'Under 0.5' },
-};
+// Busca de odds (/odds) removida em dez/2026 pra economizar cota da
+// API-Football (plano de 100 req/dia): a odd não influenciava score nem
+// aprovação, só aparecia na tela. odds_mercado_real e odds_1x2_devigada
+// seguem no retorno como null, e os Gates 7/8 (informativos) não disparam.
 
-// Busca a odd real de mercado pro confronto, se o plano da API-Football
-// cobrir o endpoint /odds. Se não cobrir (403/erro) ou não achar o mercado
-// específico na resposta, retorna null silenciosamente — nunca trava a
-// análise por causa disso, é só um dado extra quando disponível.
-async function buscarOddsReais(fixtureId, mercado, headers) {
-  const mapa = ODDS_MAPA[mercado];
-  if (!fixtureId || !mapa) return null;
-  try {
-    const res = await fetchComRetry(
-      `https://v3.football.api-sports.io/odds?fixture=${fixtureId}`,
-      { headers }
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const bookmakers = data?.response?.[0]?.bookmakers || [];
-    if (bookmakers.length === 0) return null;
-
-    // Double Chance SEM valor fixo = Dupla Chance: devolve as duas opções
-    // relevantes (Home/Draw e Draw/Away) e deixa a IA decidir qual bate com
-    // o favorito que ELA identificou — o código não sabe ainda quem é
-    // favorito nesse ponto. Mercados como Lay Empate JÁ sabem o valor exato
-    // que querem ("Home/Away") e caem no branch genérico abaixo, não aqui.
-    if (mapa.bet === 'Double Chance' && mapa.value === null) {
-      const valores = { 'Home/Draw': [], 'Draw/Away': [] };
-      for (const bm of bookmakers) {
-        const aposta = bm.bets?.find(b => b.name === 'Double Chance');
-        for (const v of (aposta?.values || [])) {
-          if (valores[v.value]) valores[v.value].push(parseFloat(v.odd));
-        }
-      }
-      const media = arr => arr.length ? +(arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2) : null;
-      const homeDraw = media(valores['Home/Draw']);
-      const drawAway = media(valores['Draw/Away']);
-      if (homeDraw == null && drawAway == null) return null;
-      return { mercado, odd_1x_time_a: homeDraw, odd_x2_time_b: drawAway, casas_consultadas: bookmakers.length };
-    }
-
-    // Genérico: pega a média da odd pro valor específico do mercado (ex:
-    // "Over 1.5" em Goals Over/Under, "No" em Both Teams Score, "Home/Away"
-    // em Double Chance pra Lay Empate) entre todas as casas que oferecem.
-    // Também coleta o valor COMPLEMENTAR (mesma resposta, sem custo extra)
-    // quando o mapa define um — é o que permite de-vigar a odd abaixo.
-    const valores = [];
-    const valoresComplemento = [];
-    for (const bm of bookmakers) {
-      const aposta = bm.bets?.find(b => b.name === mapa.bet);
-      const v = aposta?.values?.find(v => v.value === mapa.value);
-      if (v) valores.push(parseFloat(v.odd));
-      if (mapa.complemento) {
-        const vc = aposta?.values?.find(v => v.value === mapa.complemento);
-        if (vc) valoresComplemento.push(parseFloat(vc.odd));
-      }
-    }
-    if (valores.length === 0) return null;
-    const oddMedia = +(valores.reduce((a, b) => a + b, 0) / valores.length).toFixed(2);
-
-    // De-vig: soma das probabilidades implícitas das duas pontas (1/odd)
-    // é sempre > 1 numa casa de apostas real — o excesso é a margem da
-    // casa (overround). Dividir a probabilidade bruta do lado que nos
-    // interessa por essa soma remove a margem e dá a probabilidade "justa"
-    // que o mercado está de fato precificando. Só calculável quando há
-    // odd do complemento também cotada (nem toda casa lista os dois lados
-    // do mesmo tipo de aposta) — se não houver, fica null e o Gate 7 no
-    // route.js simplesmente não se aplica pra essa análise.
-    let probabilidadeDevigada = null;
-    if (mapa.complemento && valoresComplemento.length > 0) {
-      const oddComplementoMedia = valoresComplemento.reduce((a, b) => a + b, 0) / valoresComplemento.length;
-      const probBruta = 1 / oddMedia;
-      const probComplementoBruta = 1 / oddComplementoMedia;
-      const overround = probBruta + probComplementoBruta;
-      probabilidadeDevigada = +((probBruta / overround) * 100).toFixed(1);
-    }
-
-    return {
-      mercado,
-      valor: mapa.value,
-      odd_media: oddMedia,
-      casas_consultadas: valores.length,
-      probabilidade_devigada: probabilidadeDevigada,
-    };
-  } catch (e) {
-    logErro('buscarOddsReais', { fixtureId, mercado }, e);
-    return null;
-  }
-}
-
-// De-vig de verdade pra Dupla Chance/Lay Empate — o Gate 7 (baseado em
-// buscarOddsReais acima) deixa esses dois de fora porque Double Chance é
-// mercado de 3 saídas SOBREPOSTAS (Home/Draw, Draw/Away, Home/Away cada
-// um cobre 2 dos 3 resultados possíveis) — a soma das probabilidades
-// implícitas dos 3 dá 2 + overround, não 1 + overround como nos mercados
-// de duas pontas puras, então o mesmo cálculo simples do Gate 7 dá
-// resultado errado se aplicado aqui.
-// A solução correta é usar o mercado "Match Winner" (1X2 clássico: Home,
-// Draw, Away, mutuamente exclusivos) da MESMA resposta de /odds que já é
-// buscada — sem chamada de API extra, só um bet type diferente dentro do
-// mesmo payload. Com os 3 valores mutuamente exclusivos, o de-vig padrão
-// (dividir cada probabilidade bruta pela soma das três) é matematicamente
-// correto.
-async function buscarOddsMatchWinner(fixtureId, headers) {
-  if (!fixtureId) return null;
-  try {
-    const res = await fetchComRetry(
-      `https://v3.football.api-sports.io/odds?fixture=${fixtureId}`,
-      { headers }
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    const bookmakers = data?.response?.[0]?.bookmakers || [];
-    if (bookmakers.length === 0) return null;
-
-    const valores = { Home: [], Draw: [], Away: [] };
-    for (const bm of bookmakers) {
-      const aposta = bm.bets?.find(b => b.name === 'Match Winner');
-      for (const v of (aposta?.values || [])) {
-        if (valores[v.value]) valores[v.value].push(parseFloat(v.odd));
-      }
-    }
-    const media = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
-    const oddHome = media(valores.Home), oddDraw = media(valores.Draw), oddAway = media(valores.Away);
-    if (oddHome == null || oddDraw == null || oddAway == null) return null;
-
-    const pHome = 1 / oddHome, pDraw = 1 / oddDraw, pAway = 1 / oddAway;
-    const overround = pHome + pDraw + pAway;
-
-    return {
-      casas_consultadas: bookmakers.length,
-      prob_devigada_home: +((pHome / overround) * 100).toFixed(1),
-      prob_devigada_draw: +((pDraw / overround) * 100).toFixed(1),
-      prob_devigada_away: +((pAway / overround) * 100).toFixed(1),
-    };
-  } catch (e) {
-    logErro('buscarOddsMatchWinner', { fixtureId }, e);
-    return null;
-  }
-}
 // Placar dos 90 MINUTOS de um fixture, independente de prorrogação.
 // Em jogos decididos na prorrogação/pênaltis (status AET/PEN), o campo
 // "goals" da API-Football inclui os gols do tempo extra — mas toda a
@@ -596,7 +497,7 @@ function agregarJogos(jogos, teamId) {
 // robusta quando a amostra "presa" à competição atual for pequena.
 async function buscarFormaRecente(teamId, headers, qtd = 10, incluirEscanteios = false, debugTag = null, debugSink = null) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/fixtures?team=${teamId}&last=${qtd}`,
       { headers }
     );
@@ -706,7 +607,7 @@ function pctGolsAteOIntervalo(porMinuto) {
 async function buscarEstatisticasTime(teamId, leagueId, season, headers, debugTag = null, debugSink = null) {
   if (!leagueId || !season) return null;
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/teams/statistics?team=${teamId}&league=${leagueId}&season=${season}`,
       { headers }
     );
@@ -804,7 +705,7 @@ const AMOSTRA_MINIMA_ESTATISTICA_TEMPORADA = 3;
 // doméstica ativa no momento), retorna null e o chamador mantém o que já tinha.
 async function buscarLigaDomestica(teamId, headers) {
   try {
-    const res = await fetchComRetry(
+    const res = await fetchApiFootball(
       `https://v3.football.api-sports.io/leagues?team=${teamId}&current=true`,
       { headers }
     );
@@ -1021,17 +922,8 @@ export async function getFootballData(jogo, opts = {}) {
     ? await mediaEscanteios(h2h, headers)
     : null;
 
-  const oddsReais = mercado && ODDS_MAPA[mercado]
-    ? await buscarOddsReais(fixtureFuturo?.id, mercado, headers)
-    : null;
-
-  // De-vig correto (via Match Winner/1X2) só faz sentido pros dois
-  // mercados que o Gate 7 deixa de fora — ver comentário em
-  // buscarOddsMatchWinner. Não busca pros outros pra não gastar chamada
-  // à toa numa análise que nunca vai usar esse dado.
-  const oddsMatchWinner = (mercado === 'Dupla Chance' || mercado === 'Lay Empate')
-    ? await buscarOddsMatchWinner(fixtureFuturo?.id, headers)
-    : null;
+  const oddsReais = null;
+  const oddsMatchWinner = null;
 
   // Prioriza a competição do confronto EXATO (achado via H2H) pra decidir
   // se é modo copa; se não achou esse confronto específico (ex: chaveamento
