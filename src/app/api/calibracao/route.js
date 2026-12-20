@@ -145,15 +145,17 @@ export async function GET(request) {
   // também: se o baseline errar feio, ele fica informativo pra sempre.
   // Mesmo protocolo de leitura dos outros blocos: mínimo de amostra por
   // faixa antes de concluir qualquer coisa.
-  function probBaselineDe(d) {
+  // sufixo '' = modelo salvo (v2 em diante); '_v1' = modelo antigo, que o
+  // v2 também calcula e salva pra comparação nas MESMAS análises.
+  function probBaselineDe(d, sufixo = '') {
     const b = d.baseline;
     if (!b) return null;
     if (d.mercado === 'Dupla Chance') {
-      if (d.lado_aprovado === '1X') return b.prob_1x ?? null;
-      if (d.lado_aprovado === 'X2') return b.prob_x2 ?? null;
+      if (d.lado_aprovado === '1X') return b[`prob_1x${sufixo}`] ?? null;
+      if (d.lado_aprovado === 'X2') return b[`prob_x2${sufixo}`] ?? null;
       return null;
     }
-    return b.probabilidade_estimada ?? null;
+    return b[sufixo ? `probabilidade${sufixo}` : 'probabilidade_estimada'] ?? null;
   }
   function faixaBaseline(p) {
     if (p < 70) return '<70';
@@ -178,6 +180,44 @@ export async function GET(request) {
     // baseline e score responde objetivamente "quem prevê melhor?".
     somaAbsErroBaseline += Math.abs(prob - (green ? 100 : 0));
     somaAbsErroScore += Math.abs(d.score - (green ? 100 : 0));
+  }
+  // v1 vs v2 nas mesmas análises (só as gravadas pelo modelo v2, que traz os
+  // dois). Brier score: média de (prob - desfecho)², em escala 0-1; menor é
+  // melhor. Penaliza mais que o erro absoluto quem erra com muita confiança.
+  const comparacaoVersoes = { analises: 0, brier_v1: 0, brier_v2: 0 };
+  for (const { d, prob } of comBaseline) {
+    if ((d.baseline?.versao_modelo ?? 1) < 2) continue;
+    const probV1 = probBaselineDe(d, '_v1');
+    if (probV1 == null) continue;
+    const y = d.resultado === 'green' ? 1 : 0;
+    comparacaoVersoes.analises++;
+    comparacaoVersoes.brier_v1 += (probV1 / 100 - y) ** 2;
+    comparacaoVersoes.brier_v2 += (prob / 100 - y) ** 2;
+  }
+  // Score decidido pela IA (antes) vs pelo modelo + ajuste limitado (depois)
+  // — o mesmo campo "score" muda de origem, então mede-se separado.
+  const porFonte = {};
+  for (const d of aprovadasResolvidas) {
+    const fonte = d.baseline?.decisao?.fonte_probabilidade || 'ia';
+    if (!porFonte[fonte]) porFonte[fonte] = { fonte_probabilidade: fonte, total: 0, greens: 0, soma_score: 0, brier: 0 };
+    const c = porFonte[fonte];
+    const y = d.resultado === 'green' ? 1 : 0;
+    c.total++; c.greens += y; c.soma_score += d.score; c.brier += (d.score / 100 - y) ** 2;
+  }
+  const calibracaoPorFonte = Object.values(porFonte).map(c => ({
+    fonte_probabilidade: c.fonte_probabilidade,
+    total: c.total,
+    score_medio: +(c.soma_score / c.total).toFixed(1),
+    taxa_acerto_real: +((c.greens / c.total) * 100).toFixed(1),
+    wilson_lower_bound: wilsonLowerBound(c.greens, c.total),
+    brier: +(c.brier / c.total).toFixed(4),
+    amostra_insuficiente: c.total < 30,
+  }));
+  if (comparacaoVersoes.analises) {
+    comparacaoVersoes.brier_v1 = +(comparacaoVersoes.brier_v1 / comparacaoVersoes.analises).toFixed(4);
+    comparacaoVersoes.brier_v2 = +(comparacaoVersoes.brier_v2 / comparacaoVersoes.analises).toFixed(4);
+  } else {
+    comparacaoVersoes.brier_v1 = comparacaoVersoes.brier_v2 = null;
   }
   const calibracaoBaselinePoisson = Object.values(porFaixaBaseline)
     .map(c => ({
@@ -210,11 +250,18 @@ export async function GET(request) {
     // Comparação baseline Poisson vs realidade — só popula pra análises
     // feitas depois da introdução do baseline (jul/2026). erro_medio_* em
     // pontos percentuais: menor = previsão mais próxima do desfecho real.
+    calibracao_por_fonte_probabilidade: calibracaoPorFonte,
     calibracao_baseline_poisson: {
       analises_com_baseline: comBaseline.length,
       erro_medio_baseline: comBaseline.length ? +(somaAbsErroBaseline / comBaseline.length).toFixed(1) : null,
       erro_medio_score_ia: comBaseline.length ? +(somaAbsErroScore / comBaseline.length).toFixed(1) : null,
       por_faixa: calibracaoBaselinePoisson,
+      comparacao_v1_v2: {
+        ...comparacaoVersoes,
+        aviso: comparacaoVersoes.analises < 30
+          ? 'Menos de 30 análises com os dois modelos — diferença ainda não é conclusiva.'
+          : null,
+      },
     },
     aviso_sinais_fracos: comSinais.length === 0
       ? 'Nenhuma análise no histórico ainda tem sinais_fracos_count gravado (coluna nova) — essa quebra só populará daqui pra frente.'

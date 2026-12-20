@@ -10,6 +10,7 @@ import { getCached, setCached } from '@/lib/cache';
 import { fetchComRetry } from '@/lib/fetchUtil';
 import { getFootballData, logErro } from '@/lib/footballData';
 import { calcularBaselinePoisson } from '@/lib/poissonBaseline';
+import { aplicarProbabilidadeDoModelo, MODO_PROBABILIDADE, AJUSTE_MAX_NEGATIVO, AJUSTE_MAX_POSITIVO } from '@/lib/decisaoProbabilidade';
 
 // Cache de análises já feitas, TTL de 2h, pra não gastar chamada de
 // API-Football/Anthropic repetindo o mesmo confronto+mercado em sequência.
@@ -1394,7 +1395,16 @@ function montarSystemPrompt() {
 13. Se o mercado for "Dupla Chance", você precisa identificar explicitamente qual lado está sendo aprovado e preencher o campo "lado_aprovado" com "1X" (Time A, o mandante, não perde — vence ou empata) ou "X2" (Time B, o visitante, não perde). Isso não é opcional: é o que permite, dias depois, checar o placar real e saber se a aprovação bateu ou não. Pra qualquer mercado que não seja "Dupla Chance", "lado_aprovado" deve ser sempre null.
 14. Se a mensagem do usuário incluir um bloco "CONTEXTO DE CALIBRAÇÃO HISTÓRICA", esse é o desempenho real e medido desse mercado especificamente (taxa de acerto de sinais aprovados e já resolvidos, com limite inferior de confiança estatística). Use isso SÓ como ajuste de confiança geral, nunca como critério de aprovação: se o limite inferior estiver bem abaixo do esperado pra esse mercado, seja mais conservador no score mesmo que os critérios individuais pareçam bons, e mencione isso no "insight". NUNCA use uma taxa histórica boa pra justificar aprovar um sinal que não atende aos critérios estatísticos do jogo atual — o histórico informa o quanto confiar no sistema como um todo, não substitui a análise do confronto específico. Se esse bloco não estiver presente, é porque ainda não há amostra suficiente desse mercado pra esse cálculo — não trate a ausência como sinal bom ou ruim.
 15. "forma_recente_time_a/b" pode trazer um subcampo "descanso" com "dias_desde_ultimo_jogo", "jogos_ultimos_7_dias" e "jogos_ultimos_14_dias" — calendário do time até a data do confronto analisado. NÃO existe uma direção fixa de "calendário apertado = pior": times grandes costumam rotacionar elenco pra preservar titulares em jogos de calendário cheio (o resultado principal não necessariamente piora); times sem profundidade de elenco sentem mais o desgaste. Use como CONTEXTO pra explicar performance inconsistente quando fizer sentido (ex: "media_gols_marcados" caiu nos "ultimos_5" e o time vinha de 3 jogos em 7 dias — desgaste é uma explicação plausível), não como regra numérica de desconto automático de score. "dias_desde_ultimo_jogo" muito alto (15+) pode indicar falta de ritmo competitivo, principalmente após pausas de seleção — também mencione se relevante. Se "descanso" vier null ou ausente, é porque não havia jogos recentes suficientes com data pra calcular — trate como ausência de dado, não como sinal de calendário tranquilo.
-16. Os dados podem trazer um campo "baseline_poisson" — uma estimativa determinística, calculada em código, da probabilidade desse mercado a partir das médias de ataque e defesa dos DOIS times combinadas (modelo de Poisson; pra escanteios, aproximação normal). O campo "fonte" indica de qual recorte as médias vieram. Use isso como ÂNCORA DE SANIDADE da sua "probabilidade_real": se a sua estimativa divergir 15pp ou mais do baseline, isso exige justificativa explícita no "insight" apontando qual dado concreto sustenta a divergência (H2H recente forte, mudança de momento clara em "ultimos_5", contexto que médias não capturam) — sem justificativa concreta, aproxime sua estimativa do baseline em vez de confiar no seu palpite. Pra "Dupla Chance", o baseline traz "prob_1x" e "prob_x2" — use o do lado que você está aprovando. Limitações conhecidas do modelo (reconheça, mas não use como desculpa genérica pra ignorá-lo): assume independência entre os gols dos dois times e não sabe de lesões, desfalques ou motivação. O baseline NÃO é critério de aprovação nem de reprovação automática — é referência de calibração. Se o campo não estiver presente, siga a análise normal sem mencioná-lo.
+16. Os dados podem trazer um campo "baseline_poisson" — uma estimativa determinística, calculada em código, da probabilidade desse mercado a partir das médias de ataque e defesa dos DOIS times combinadas (modelo de Poisson com correção Dixon-Coles, ponderado por recência e ajustado por mando; pra escanteios, binomial negativa). O campo "fonte" indica de qual recorte as médias vieram. Use isso como ÂNCORA DE SANIDADE da sua "probabilidade_real": se a sua estimativa divergir 15pp ou mais do baseline, isso exige justificativa explícita no "insight" apontando qual dado concreto sustenta a divergência (H2H recente forte, mudança de momento clara em "ultimos_5", contexto que médias não capturam) — sem justificativa concreta, aproxime sua estimativa do baseline em vez de confiar no seu palpite. Pra "Dupla Chance", o baseline traz "prob_1x" e "prob_x2" — use o do lado que você está aprovando. Limitações conhecidas do modelo (reconheça, mas não use como desculpa genérica pra ignorá-lo): não ajusta pela força dos adversários já enfrentados e não sabe de lesões, desfalques ou motivação. O baseline NÃO é critério de aprovação nem de reprovação automática — é referência de calibração. Se o campo não estiver presente, siga a análise normal sem mencioná-lo.${MODO_PROBABILIDADE === 'modelo' ? `
+17. QUEM DEFINE A PROBABILIDADE: quando "baseline_poisson" estiver presente, a probabilidade final e o score são calculados EM CÓDIGO como: probabilidade do baseline + "ajuste_contexto_pp". Seu papel não é estimar a probabilidade do zero — é dizer o quanto o contexto que o modelo NÃO enxerga muda o número dele. O modelo já considera médias de gols marcados/sofridos, mando de campo e recência; ele NÃO considera: confrontos diretos, mudança brusca de momento em "ultimos_5", descanso/calendário, contexto de copa, contexto de calibração histórica, estatística de temporada inteira divergente da forma recente. Regras do ajuste:
+    - Inteiro de -${AJUSTE_MAX_NEGATIVO} a +${AJUSTE_MAX_POSITIVO}. Valores fora disso são cortados em código.
+    - Use 0 quando não houver dado concreto fora do modelo que justifique mexer. 0 é o padrão, não exceção.
+    - Ajuste positivo exige dado concreto e forte; seja mais rápido em ajustar pra baixo do que pra cima.
+    - Explique em "justificativa_ajuste" citando o número que sustenta o ajuste.
+    - "aprovado": false continua sendo seu VETO — use quando algum critério específico do mercado falhar de forma concreta. Mas você não consegue aprovar algo que o modelo não sustenta: a aprovação final exige score >= mínimo.
+    - Pra "Dupla Chance", o lado é o do favorito pelo modelo (maior entre prob_1x e prob_x2) — analise esse lado.
+    - Não cite números de score ou de probabilidade no "insight"/"resumo" (o número final é calculado depois); fale dos dados.
+    Os campos "score" e "probabilidade_real" que você devolve são guardados só para comparação.` : ''}
 
 Responda SOMENTE com JSON válido, sem markdown, sem texto fora do JSON.`;
 }
@@ -1498,6 +1508,13 @@ export async function POST(request) {
       odds_mercado_real, odds_1x2_devigada,
       ...dadosParaPrompt
     } = dadosReais;
+    // Campos *_v1 do baseline existem só pra comparação no /api/calibracao —
+    // mostrar dois números de probabilidade pra IA só confundiria.
+    if (dadosParaPrompt.baseline_poisson) {
+      dadosParaPrompt.baseline_poisson = Object.fromEntries(
+        Object.entries(dadosParaPrompt.baseline_poisson).filter(([k]) => !k.endsWith('_v1'))
+      );
+    }
     const blocoDados = dadosReais.disponivel
       ? `DADOS:\n${JSON.stringify(dadosParaPrompt)}`
       : `DADOS: indisponíveis. Motivo: ${dadosReais.motivo}`;
@@ -1545,7 +1562,7 @@ ${blocoCalibracao}
 ${blocoDados}
 
 Responda SOMENTE JSON válido sem markdown, neste formato exato:
-{"evento":"nome formatado","competicao":"liga ou null","score":0-100,"aprovado":bool,"odds_estimada":"1.XX","probabilidade_real":0-100,"criterios_atendidos":["..."],"criterios_nao_atendidos":["..."],"alertas":[],"insight":"frase curta explicando o score, citando dado real se houver","resumo":"2-3 frases operacionais para o trader","lado_aprovado":"1X ou X2 (APENAS se mercado for Dupla Chance, indicando qual lado você aprovou — Time A não perde = 1X, Time B não perde = X2); para qualquer outro mercado, sempre null"}`
+{"evento":"nome formatado","competicao":"liga ou null","score":0-100,"aprovado":bool,"odds_estimada":"1.XX","probabilidade_real":0-100,"criterios_atendidos":["..."],"criterios_nao_atendidos":["..."],"alertas":[],"insight":"frase curta explicando o score, citando dado real se houver","resumo":"2-3 frases operacionais para o trader","ajuste_contexto_pp":inteiro de -${AJUSTE_MAX_NEGATIVO} a +${AJUSTE_MAX_POSITIVO} (ver Regra 17; 0 se não houver contexto concreto),"justificativa_ajuste":"dado concreto que sustenta o ajuste, ou null se 0","lado_aprovado":"1X ou X2 (APENAS se mercado for Dupla Chance, indicando qual lado você aprovou — Time A não perde = 1X, Time B não perde = X2); para qualquer outro mercado, sempre null"}`
           }]
         }),
       }, { tentativas: 1, timeoutMs: 50000 }),
@@ -1567,6 +1584,23 @@ Responda SOMENTE JSON válido sem markdown, neste formato exato:
     result._oddsReais = dadosReais.odds_mercado_real || null;
     result._contextoCalibracao = contextoCalibracao;
     result._baselinePoisson = dadosReais.baseline_poisson || null;
+
+    // Probabilidade final = modelo estatístico + ajuste limitado da IA (ver
+    // lib/decisaoProbabilidade.js). Roda ANTES dos gates, que continuam
+    // podendo reverter a aprovação depois. O registro da decisão vai junto
+    // do baseline no dados_reais_snapshot, pra calibração separar análises
+    // decididas pela IA das decididas pelo modelo.
+    if (dadosReais.disponivel) {
+      aplicarProbabilidadeDoModelo(mercado, dadosReais.baseline_poisson, result, min);
+      if (dadosReais.baseline_poisson) {
+        dadosReais.baseline_poisson.decisao = {
+          fonte_probabilidade: result._fonte_probabilidade,
+          probabilidade_modelo: result._probabilidade_modelo ?? null,
+          ajuste_ia_pp: result.ajuste_contexto_pp ?? null,
+          score_ia_original: result._score_ia_original,
+        };
+      }
+    }
 
     // Reverte a aprovação na marra se o dado real não sustenta, mesmo que a
     // IA tenha aprovado — não depende mais só da IA "lembrar" da Regra 12.
