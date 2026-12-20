@@ -49,20 +49,31 @@ export async function GET(request) {
 
   let resolvidos = 0, semDadoSuficiente = 0, jogoNaoFinalizado = 0, erros = 0;
 
-  for (const analise of pendentes || []) {
+  // Busca os placares em LOTE: /fixtures?ids= aceita até 20 jogos por
+  // requisição, e várias análises (mercados diferentes) costumam apontar pro
+  // MESMO jogo. Antes era 1 requisição por análise pendente — com o plano de
+  // 100 req/dia, o cron sozinho podia esgotar a cota.
+  const fixtureIds = [...new Set((pendentes || []).map(a => a.fixture_id))];
+  const fixturesPorId = new Map();
+  for (let i = 0; i < fixtureIds.length; i += 20) {
+    const lote = fixtureIds.slice(i, i + 20);
     try {
       const res = await fetchComRetry(
-        `https://v3.football.api-sports.io/fixtures?id=${analise.fixture_id}`,
+        `https://v3.football.api-sports.io/fixtures?ids=${lote.join('-')}`,
         { headers }
       );
-      if (!res.ok) { erros++; continue; }
+      if (!res.ok) { logErro('cron_resolver_lote', { lote }, new Error(`status ${res.status}`)); continue; }
       const data = await res.json();
-      const f = data?.response?.[0];
-      if (!f) { erros++; continue; }
+      for (const f of data?.response || []) fixturesPorId.set(f.fixture?.id, f);
+    } catch (e) {
+      logErro('cron_resolver_lote', { lote }, e);
+    }
+  }
 
-      // Só resolve jogo de fato encerrado. PST/CANC/ABD/INT ficam pendentes
-      // pra sempre (não tem placar válido) — não é erro, é estado esperado
-      // de uma fração pequena dos jogos.
+  for (const analise of pendentes || []) {
+    try {
+      const f = fixturesPorId.get(analise.fixture_id);
+      if (!f) { erros++; continue; }
       const status = f.fixture?.status?.short;
       if (!['FT', 'AET', 'PEN'].includes(status)) {
         jogoNaoFinalizado++;
