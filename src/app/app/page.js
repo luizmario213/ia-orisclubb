@@ -1026,6 +1026,14 @@ export default function App() {
                             <div style={{fontSize:'14px',color:C.text,fontWeight:600,marginBottom:'2px'}}>{result.evento || jogo}</div>
                             <div style={{fontSize:'12px',color:C.muted}}>{result.competicao}</div>
                             <div style={{fontSize:'12px',color:C.muted,marginTop:'8px',lineHeight:1.6}}>{result.insight}</div>
+                            {result._fonte_probabilidade === 'modelo' && (
+                              <div style={{marginTop:'8px',fontSize:'11px',color:C.muted,fontFamily:FONT_MONO,lineHeight:1.6}}>
+                                Modelo {result._probabilidade_modelo}% {result.ajuste_contexto_pp >= 0 ? '+' : '−'} ajuste IA {Math.abs(result.ajuste_contexto_pp)}pp = {result.probabilidade_real}%
+                                {result.ajuste_contexto_pp !== 0 && result.justificativa_ajuste && (
+                                  <span style={{color:C.muted2}}> · {result.justificativa_ajuste}</span>
+                                )}
+                              </div>
+                            )}
                             {result._oddsReais && (
                               <div style={{marginTop:'8px',fontSize:'11px',color:C.orangeGlow,fontFamily:FONT_MONO}}>
                                 {result._oddsReais.odd_media != null && `Odd real do mercado (${result._oddsReais.valor}): ${result._oddsReais.odd_media}`}
